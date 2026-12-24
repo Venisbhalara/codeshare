@@ -9,6 +9,8 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
+      - key: ALLOWED_ORIGINS
+        value: https://codeeflow.vercel.app
       - key: COOKIE_SECRET
         generateValue: true
       - key: JWT_SECRET

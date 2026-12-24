@@ -23,6 +23,8 @@ function base64UrlDecode(str) {
   return Buffer.from(b64, 'base64').toString('utf8');
 }
 
+const DEFAULT_ALLOWED_ORIGINS = ['https://codeeflow.vercel.app'];
+
 function isAllowedOrigin(origin, req = null) {
   if (!origin) return true;
   let parsed;
@@ -48,6 +50,7 @@ function isAllowedOrigin(origin, req = null) {
   }
 
   const configured = [
+    ...DEFAULT_ALLOWED_ORIGINS,
     process.env.ALLOWED_ORIGINS || '',
     process.env.APP_URL || '',
     process.env.PUBLIC_URL || '',

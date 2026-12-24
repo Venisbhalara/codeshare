@@ -666,6 +666,40 @@ async function runVerification() {
     });
     assert.strictEqual(cswshBlocked, true);
 
+    // Other untrusted *.vercel.app origins remain blocked with 403
+    const evilVercelBlocked = await new Promise((resolve) => {
+      const wsEvilVercel = new WebSocket(`ws://127.0.0.1:${port}/-/api/graphql`, 'codeshare-graphql-ws', {
+        headers: { Origin: 'https://evil-attacker.vercel.app' }
+      });
+      wsEvilVercel.once('unexpected-response', (_req, res) => {
+        wsEvilVercel.terminate();
+        resolve(res.statusCode === 403);
+      });
+      wsEvilVercel.once('error', () => resolve(true));
+      wsEvilVercel.once('open', () => {
+        wsEvilVercel.close();
+        resolve(false);
+      });
+    });
+    assert.strictEqual(evilVercelBlocked, true);
+
+    // Production Vercel frontend origin (https://codeeflow.vercel.app) is allowed
+    const prodVercelAllowed = await new Promise((resolve) => {
+      const wsProd = new WebSocket(`ws://127.0.0.1:${port}/-/api/graphql`, 'codeshare-graphql-ws', {
+        headers: { Origin: 'https://codeeflow.vercel.app' }
+      });
+      wsProd.once('open', () => {
+        wsProd.close();
+        resolve(true);
+      });
+      wsProd.once('unexpected-response', (_req, res) => {
+        wsProd.terminate();
+        resolve(false);
+      });
+      wsProd.once('error', () => resolve(false));
+    });
+    assert.strictEqual(prodVercelAllowed, true);
+
     // HIGH-03: Subresource image CSRF to /logout is blocked (403)
     const imgLogoutRes = await httpRequest(port, {
       path: '/logout',

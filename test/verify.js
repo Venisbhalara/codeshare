@@ -236,8 +236,64 @@ async function runVerification() {
     );
     assert.strictEqual(renameRes.status, 200);
     const renameJson = JSON.parse(renameRes.body);
-    assert.strictEqual(renameJson.data.updateCodeshare.codeshare.slug, shortId);
+    const expectedSlug = `Studio-Session-${shortId}`;
+    assert.strictEqual(renameJson.data.updateCodeshare.codeshare.slug, expectedSlug);
     assert.strictEqual(renameJson.data.updateCodeshare.codeshare.title, customTitle);
+
+    // Accessible by BOTH the custom slug (case-insensitive) AND original shortId with all code intact
+    const customSlugRoomRes = await httpRequest(port, {
+      path: `/${expectedSlug}`,
+      method: 'GET'
+    });
+    assert.strictEqual(customSlugRoomRes.status, 200);
+    assert(customSlugRoomRes.body.includes(`"shortId":"${shortId}"`));
+    assert(customSlugRoomRes.body.includes(`"slug":"${expectedSlug}"`));
+    assert(customSlugRoomRes.body.includes('Hello Codeshare!'));
+
+    const customSlugLowerRes = await httpRequest(port, {
+      path: `/${expectedSlug.toLowerCase()}`,
+      method: 'GET'
+    });
+    assert.strictEqual(customSlugLowerRes.status, 200);
+    assert(customSlugLowerRes.body.includes(`"shortId":"${shortId}"`));
+    assert(customSlugLowerRes.body.includes('Hello Codeshare!'));
+
+    // Another room trying to claim the same slug gets a unique suffix (-2) instead of hijacking
+    const secondNewRes = await httpRequest(port, { path: '/new', method: 'GET' });
+    const secondShortId = secondNewRes.headers.location.slice(1);
+    const secondCookie = (secondNewRes.headers['set-cookie'] || []).map((c) => c.split(';')[0]).join('; ');
+    const collideRenameRes = await httpRequest(
+      port,
+      {
+        path: '/-/api/graphql',
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: secondCookie }
+      },
+      JSON.stringify({
+        operationName: 'updateCodeshareMutation',
+        query: 'mutation { updateCodeshare }',
+        variables: { input: { id: encodeRelayId('Codeshare', secondShortId), title: customTitle } }
+      })
+    );
+    const collideJson = JSON.parse(collideRenameRes.body);
+    assert.strictEqual(collideJson.data.updateCodeshare.codeshare.slug, `${expectedSlug}-2`);
+
+    // Reserved route name falls back safely to the room's immutable ID
+    const reservedRenameRes = await httpRequest(
+      port,
+      {
+        path: '/-/api/graphql',
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: secondCookie }
+      },
+      JSON.stringify({
+        operationName: 'updateCodeshareMutation',
+        query: 'mutation { updateCodeshare }',
+        variables: { input: { id: encodeRelayId('Codeshare', secondShortId), title: 'login' } }
+      })
+    );
+    const reservedJson = JSON.parse(reservedRenameRes.body);
+    assert.strictEqual(reservedJson.data.updateCodeshare.codeshare.slug, secondShortId);
 
     const origRoomRes = await httpRequest(port, {
       path: `/${shortId}`,
@@ -767,7 +823,8 @@ async function runVerification() {
     }
 
     // Set room title and create a second file tab with content from Device A
-    const cpTitle = 'Cross Device Check';
+    const cpTitle = `Cross Device ${cpShortId}`;
+    const cpExpectedSlug = `Cross-Device-${cpShortId}`;
     await httpRequest(
       port,
       {
@@ -806,13 +863,20 @@ async function runVerification() {
       })
     );
 
-    // Device B (fresh cookies) joins via /join?room=... and loads the room page
+    // Device B (fresh cookies) joins via /join?room=... (by custom room name AND by ID)
+    const cpJoinByNameRes = await httpRequest(port, {
+      path: `/join?room=${encodeURIComponent(cpTitle)}`,
+      method: 'GET'
+    });
+    assert.strictEqual(cpJoinByNameRes.status, 302);
+    assert.strictEqual(cpJoinByNameRes.headers.location, `/${cpExpectedSlug}`);
+
     const cpJoinRes = await httpRequest(port, {
       path: `/join?room=${encodeURIComponent(cpShortId)}`,
       method: 'GET'
     });
     assert.strictEqual(cpJoinRes.status, 302);
-    assert.strictEqual(cpJoinRes.headers.location, `/${cpShortId}`);
+    assert.strictEqual(cpJoinRes.headers.location, `/${cpExpectedSlug}`);
 
     const cpRoomB = await httpRequest(port, { path: cpJoinRes.headers.location, method: 'GET' });
     assert.strictEqual(cpRoomB.status, 200);

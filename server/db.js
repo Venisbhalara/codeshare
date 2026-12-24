@@ -35,6 +35,12 @@ const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
 const FREE_SAVED_LIMIT = 20;
 const MAX_PASSWORD_LENGTH = 128;
 const MAX_FILE_CONTENT_BYTES = 256 * 1024;
+const RESERVED_SLUGS = new Set([
+  'new', 'join', 'codes', 'plans', 'settings',
+  'login', 'register', 'logout', 'interview', 'teach',
+  'healthz', 'api', 'shared', 'admin', 'favicon.ico',
+  '-', '_'
+]);
 
 const VALID_THEMES = new Set(Array.isArray(THEMES) ? THEMES : [DEFAULT_THEME]);
 const VALID_KEYMAPS = new Set(Array.isArray(KEYMAPS) ? KEYMAPS : [DEFAULT_KEYMAP]);
@@ -450,9 +456,12 @@ class Database {
 
     Object.values(this.state.codeshares).forEach((cs) => {
       if (cs) {
-        cs.slug = cs.id;
+        if (!cs.slug) {
+          cs.slug = cs.title && cs.title !== cs.id ? toUrlSlug(cs.title, cs.id) : cs.id;
+        }
         if (cs.id === 'G8WoB4') {
           cs.title = 'G8WoB4';
+          cs.slug = 'G8WoB4';
         }
         this.ensureCodeshareFiles(cs);
       }
@@ -1176,10 +1185,55 @@ class Database {
     return codeshare;
   }
 
+  resolveUniqueSlug(rawDesired, currentRoomId) {
+    const base = toUrlSlug(rawDesired, currentRoomId);
+    if (!base || RESERVED_SLUGS.has(base.toLowerCase())) {
+      return currentRoomId;
+    }
+    const isTaken = (candidate) => {
+      const lower = candidate.toLowerCase();
+      return Object.values(this.state.codeshares).some((other) => {
+        if (!other || other.id === currentRoomId) return false;
+        if (other.id.toLowerCase() === lower) return true;
+        return Boolean(other.slug && other.slug.toLowerCase() === lower);
+      });
+    };
+    if (!isTaken(base)) {
+      return base;
+    }
+    let suffix = 2;
+    while (suffix < 1000) {
+      const suffixStr = `-${suffix}`;
+      const candidate = `${base.slice(0, 64 - suffixStr.length)}${suffixStr}`;
+      if (!RESERVED_SLUGS.has(candidate.toLowerCase()) && !isTaken(candidate)) {
+        return candidate;
+      }
+      suffix++;
+    }
+    return currentRoomId;
+  }
+
   getCodeshareByShortId(shortId) {
     if (!shortId) return null;
     this.pruneExpiredCodeshares();
-    return this.state.codeshares[shortId] || null;
+    if (this.state.codeshares[shortId]) {
+      return this.state.codeshares[shortId];
+    }
+    const target = String(shortId);
+    const exactSlugMatch = Object.values(this.state.codeshares).find(
+      (cs) => cs && cs.slug === target
+    );
+    if (exactSlugMatch) return exactSlugMatch;
+
+    const lower = target.toLowerCase();
+    return (
+      Object.values(this.state.codeshares).find(
+        (cs) =>
+          cs &&
+          ((cs.slug && cs.slug.toLowerCase() === lower) ||
+            (cs.id && cs.id.toLowerCase() === lower))
+      ) || null
+    );
   }
 
   getOrCreateCodeshareByShortId(shortId, creatorUser) {
@@ -1327,8 +1381,16 @@ class Database {
     }
 
     if (typeof input.title === 'string') {
-      cs.title = input.title.slice(0, 120);
-      cs.slug = cs.id;
+      const cleanedTitle = input.title.trim().slice(0, 120);
+      cs.title = cleanedTitle || cs.id;
+      cs.slug = cleanedTitle ? this.resolveUniqueSlug(cleanedTitle, cs.id) : cs.id;
+    }
+    if (typeof input.slug === 'string') {
+      const cleanedSlug = input.slug.trim().slice(0, 64);
+      cs.slug = cleanedSlug ? this.resolveUniqueSlug(cleanedSlug, cs.id) : cs.id;
+      if (typeof input.title !== 'string') {
+        cs.title = cs.slug;
+      }
     }
     if (typeof input.modeName === 'string' && VALID_MODES.has(input.modeName)) {
       cs.modeName = input.modeName;

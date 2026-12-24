@@ -249,7 +249,9 @@ app.get('/join', (req, res) => {
     res.redirect(302, '/');
     return;
   }
-  res.redirect(302, `/${encodeURIComponent(targetSlug)}${lineHash}`);
+  const existingRoom = db.getCodeshareByShortId(targetSlug);
+  const canonicalSlug = existingRoom ? existingRoom.slug || existingRoom.id : targetSlug;
+  res.redirect(302, `/${encodeURIComponent(canonicalSlug)}${lineHash}`);
 });
 
 // 5. Saved Codeshares Dashboard (`GET /codes`)

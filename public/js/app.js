@@ -640,14 +640,32 @@
       return slug || fallbackId;
     }
 
-    function syncBrowserUrlToSlug() {
-      const targetId = codeshare.shortId;
-      if (!targetId) return;
-      codeshare.slug = targetId;
-      const roomPath = '/' + encodeURIComponent(targetId);
+    function syncBrowserUrlToSlug(preferredSlug) {
+      const targetSlug =
+        (typeof preferredSlug === 'string' && preferredSlug.trim()) ||
+        codeshare.slug ||
+        codeshare.shortId;
+      if (!targetSlug) return;
+      codeshare.slug = targetSlug;
+      const roomPath = '/' + encodeURIComponent(targetSlug);
+      let currentDecodedPath = window.location.pathname || '/';
+      try {
+        currentDecodedPath = decodeURIComponent(currentDecodedPath);
+      } catch (_) {}
+      if (
+        currentDecodedPath !== '/' + targetSlug &&
+        window.history &&
+        typeof window.history.replaceState === 'function'
+      ) {
+        window.history.replaceState(
+          null,
+          '',
+          roomPath + window.location.search + window.location.hash
+        );
+      }
       const slugPreview = document.getElementById('live-slug-preview');
       if (slugPreview && document.activeElement !== slugPreview) {
-        slugPreview.textContent = targetId;
+        slugPreview.textContent = targetSlug;
       }
       const shareInput = document.getElementById('share-url-input');
       if (shareInput && document.activeElement !== shareInput) {
@@ -766,9 +784,7 @@
     applyTheme((me && me.settings && me.settings.theme) || 'eclipse');
     applyKeymap((me && me.settings && me.settings.keymap) || 'sublime');
     applyLanguageMode(codeshare.modeName || 'Plain Text');
-    syncBrowserUrlToSlug(
-      initialPathSlug || codeshare.slug || toUrlSlug(codeshare.title, codeshare.shortId)
-    );
+    syncBrowserUrlToSlug(codeshare.slug || codeshare.shortId);
 
     // Read-Only 3-Second Cursor Reveal Trick (`la = 3e3` in pages_[codeshareId])
     let readOnlyCursorTimeout = null;
@@ -2178,7 +2194,7 @@
     function stripCurrentRoomIdPrefix(val) {
       let str = String(val || '').trim();
       const curId = String(codeshare.shortId || '').trim();
-      if (curId && str !== curId && str.startsWith(curId)) {
+      if (curId.length >= 6 && str !== curId && str.startsWith(curId)) {
         const rest = str.slice(curId.length).replace(/^[-_]+/, '');
         if (rest) str = rest;
       }
@@ -2196,16 +2212,61 @@
           cleaned = parts.length ? decodeURIComponent(parts[parts.length - 1]) : '';
         }
       } catch (_) {}
-      return stripCurrentRoomIdPrefix(cleaned);
+      return stripCurrentRoomIdPrefix(cleaned.split('?')[0].split('#')[0]);
     }
 
     function navigateToUrlSlug(rawUrlOrSlug) {
       const extracted = extractSlugFromUrlInput(rawUrlOrSlug);
       const nextSlug = toUrlSlug(extracted, '');
-      if (nextSlug && nextSlug !== codeshare.shortId) {
+      if (nextSlug && nextSlug !== codeshare.slug && nextSlug !== codeshare.shortId) {
         window.location.href = '/' + encodeURIComponent(nextSlug);
       } else if (slugPreviewEl) {
-        slugPreviewEl.textContent = codeshare.shortId;
+        slugPreviewEl.textContent = codeshare.slug || codeshare.shortId;
+      }
+    }
+
+    async function renameCurrentRoom({ title, slug, showFeedback = false } = {}) {
+      if (!isEditable()) return;
+      const patch = {};
+      if (typeof title === 'string') patch.title = title;
+      if (typeof slug === 'string') patch.slug = slug;
+      if (!Object.keys(patch).length) return;
+
+      try {
+        const res = await gqlClient.request({
+          operationName: 'updateCodeshareMutation',
+          query: `mutation updateCodeshareMutation($input: UpdateCodeshareInput!) {
+            updateCodeshare(input: $input) {
+              codeshare {
+                id slug title modeName tabSize canEdit { me userIds }
+                files { id name modeName content updatedAt lastClientId canRename ownerToken renameRev createdBy { me userId } }
+              }
+            }
+          }`,
+          variables: {
+            input: Object.assign({ id: codeshare.id }, patch)
+          }
+        });
+        const updatedCs = res && res.updateCodeshare && res.updateCodeshare.codeshare;
+        if (updatedCs) {
+          codeshare = Object.assign(codeshare, updatedCs);
+          const nextTitle = updatedCs.title || updatedCs.shortId;
+          const nextSlug = updatedCs.slug || updatedCs.shortId;
+          const navTitle = document.getElementById('navbar-room-title');
+          if (navTitle) navTitle.textContent = nextTitle;
+          if (titleInput && document.activeElement !== titleInput) {
+            titleInput.value = nextTitle !== updatedCs.shortId ? nextTitle : '';
+          }
+          document.title = `${nextTitle} - CodeeFlow`;
+          syncBrowserUrlToSlug(nextSlug);
+          if (showFeedback) {
+            showToast(`Room renamed to /${nextSlug}`, { duration: 2200 });
+          }
+        }
+      } catch (err) {
+        if (showFeedback) {
+          showToast(err.message || 'Could not rename room.', { duration: 2500 });
+        }
       }
     }
 
@@ -2216,21 +2277,30 @@
           e.target.value = val;
         }
         const resolvedTitle = val || codeshare.shortId;
+        const previewSlug = toUrlSlug(val, codeshare.shortId);
         codeshare.title = resolvedTitle;
         const navTitle = document.getElementById('navbar-room-title');
         if (navTitle) navTitle.textContent = resolvedTitle;
+        if (slugPreviewEl && document.activeElement !== slugPreviewEl) {
+          slugPreviewEl.textContent = previewSlug;
+        }
         document.title = `${resolvedTitle} - CodeeFlow`;
-        throttledUpdateCodeshare({ title: resolvedTitle });
+        throttledUpdateCodeshare({ title: val });
       });
       titleInput.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
           e.preventDefault();
           if (e.isComposing || e.keyCode === 229) return;
-          const resolvedTitle = stripCurrentRoomIdPrefix(titleInput.value) || codeshare.shortId;
-          codeshare.title = resolvedTitle;
-          throttledUpdateCodeshare({ title: resolvedTitle });
+          const val = stripCurrentRoomIdPrefix(titleInput.value);
+          renameCurrentRoom({ title: val, showFeedback: true });
           titleInput.blur();
-          showToast('Room title saved.', { duration: 2000 });
+        }
+      });
+      titleInput.addEventListener('blur', () => {
+        const val = stripCurrentRoomIdPrefix(titleInput.value);
+        const targetSlug = val ? toUrlSlug(val, codeshare.shortId) : codeshare.shortId;
+        if (targetSlug !== codeshare.slug || (val || codeshare.shortId) !== codeshare.title) {
+          renameCurrentRoom({ title: val, showFeedback: false });
         }
       });
     }
@@ -2247,49 +2317,60 @@
           if (e.isComposing || e.keyCode === 229) {
             return;
           }
-          const rawText = slugPreviewEl.textContent;
+          const rawText = extractSlugFromUrlInput(slugPreviewEl.textContent);
           slugPreviewEl.blur();
-          navigateToUrlSlug(rawText);
+          renameCurrentRoom({ slug: rawText, showFeedback: true });
         } else if (e.key === 'Escape') {
           e.preventDefault();
-          slugPreviewEl.textContent = codeshare.shortId;
+          slugPreviewEl.textContent = codeshare.slug || codeshare.shortId;
           slugPreviewEl.blur();
         }
       });
       slugPreviewEl.addEventListener('blur', () => {
-        const rawText = slugPreviewEl.textContent.trim();
+        const rawText = extractSlugFromUrlInput(slugPreviewEl.textContent);
         if (!rawText) {
-          slugPreviewEl.textContent = codeshare.shortId;
+          slugPreviewEl.textContent = codeshare.slug || codeshare.shortId;
           return;
         }
-        navigateToUrlSlug(rawText);
+        if (rawText !== codeshare.slug) {
+          renameCurrentRoom({ slug: rawText, showFeedback: true });
+        } else {
+          slugPreviewEl.textContent = codeshare.slug || codeshare.shortId;
+        }
       });
     }
 
     if (roomTitlePillEl) {
       roomTitlePillEl.addEventListener('click', () => {
+        if (!isEditable()) return;
         if (roomTitlePillEl.querySelector('input')) return;
         const navTitle = document.getElementById('navbar-room-title');
         if (!navTitle) return;
         const input = document.createElement('input');
         input.type = 'text';
         input.className = 'room-title-inline-input';
-        input.value = '';
-        input.placeholder = codeshare.shortId;
-        input.setAttribute('aria-label', 'Enter custom room URL code');
+        input.value =
+          codeshare.title && codeshare.title !== codeshare.shortId ? codeshare.title : '';
+        input.placeholder = codeshare.slug || codeshare.shortId;
+        input.setAttribute('aria-label', 'Rename room and URL');
         navTitle.hidden = true;
         roomTitlePillEl.appendChild(input);
         input.focus();
+        input.select();
 
         let finished = false;
-        const commitPillEdit = (shouldNavigate) => {
+        const commitPillEdit = (shouldSave) => {
           if (finished) return;
           finished = true;
-          const rawVal = input.value.trim();
+          const rawVal = stripCurrentRoomIdPrefix(input.value);
           input.remove();
           navTitle.hidden = false;
-          if (shouldNavigate && rawVal) {
-            navigateToUrlSlug(rawVal);
+          if (shouldSave) {
+            const currentCustom =
+              codeshare.title && codeshare.title !== codeshare.shortId ? codeshare.title : '';
+            if (rawVal !== currentCustom) {
+              renameCurrentRoom({ title: rawVal, showFeedback: true });
+            }
           }
         };
 

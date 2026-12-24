@@ -526,10 +526,12 @@
       this.list = new DoublyLinkedList();
       this.map = new Map();
       this.outOfOrder = new Map();
+      this.checkpointIndex = -1;
     }
 
     has(index) {
-      return this.map.has(index);
+      if (this.map.has(index)) return true;
+      return index >= 0 && this.checkpointIndex >= 0 && index <= this.checkpointIndex;
     }
 
     get(index) {
@@ -545,10 +547,43 @@
       return this.map.size;
     }
 
+    _drainContiguousFrom(startIdx) {
+      let nextIdx = startIdx;
+      while (this.outOfOrder.has(nextIdx)) {
+        const queuedEdge = this.outOfOrder.get(nextIdx);
+        this.outOfOrder.delete(nextIdx);
+        if (!this.map.has(nextIdx)) {
+          const nextNode = this.list.push(nextIdx, queuedEdge);
+          this.map.set(nextIdx, nextNode);
+        }
+        nextIdx++;
+      }
+    }
+
     set(index, edge) {
+      if (index === -1) {
+        if (this.map.has(-1)) return this;
+        const cpHId =
+          edge &&
+          edge.codeHistoryEdge &&
+          edge.codeHistoryEdge.node &&
+          edge.codeHistoryEdge.node.historyId;
+        if (cpHId) {
+          this.checkpointIndex = decodeHistoryId(cpHId);
+        }
+        const node = this.list.push(-1, edge);
+        this.map.set(-1, node);
+        if (this.checkpointIndex >= 0) {
+          this._drainContiguousFrom(this.checkpointIndex + 1);
+        }
+        return this;
+      }
+
       if (this.has(index)) return this;
       const isInitialOrContiguous =
-        index <= 0 || this.has(index - 1);
+        index <= 0 ||
+        this.map.has(index - 1) ||
+        (this.checkpointIndex >= 0 && index === this.checkpointIndex + 1);
 
       if (!isInitialOrContiguous) {
         this.outOfOrder.set(index, edge);
@@ -559,14 +594,7 @@
       this.map.set(index, node);
 
       // Drain any contiguous operations waiting in outOfOrder
-      let nextIdx = index + 1;
-      while (this.outOfOrder.has(nextIdx)) {
-        const queuedEdge = this.outOfOrder.get(nextIdx);
-        this.outOfOrder.delete(nextIdx);
-        const nextNode = this.list.push(nextIdx, queuedEdge);
-        this.map.set(nextIdx, nextNode);
-        nextIdx++;
-      }
+      this._drainContiguousFrom(index + 1);
       return this;
     }
 

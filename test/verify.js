@@ -729,6 +729,117 @@ async function runVerification() {
     assert(unauthProJson.errors && unauthProJson.errors.length > 0);
     console.log('✓ Security Hardening & Access Control Regression Suite verified.');
 
+    // 3f. Cross-Device Join After 100+ Edits (Checkpoint Compaction) & Secondary File Sync
+    const cpNewRes = await httpRequest(port, { path: '/new', method: 'GET' });
+    const cpShortId = cpNewRes.headers.location.slice(1);
+    const cpRelayId = encodeRelayId('Codeshare', cpShortId);
+    const cpCookieA = (cpNewRes.headers['set-cookie'] || []).map((c) => c.split(';')[0]).join('; ');
+
+    let expectedDoc = '';
+    for (let i = 0; i < 105; i++) {
+      const ch = String.fromCharCode(65 + (i % 26));
+      const op = new TextOperation();
+      if (expectedDoc.length > 0) op.retain(expectedDoc.length);
+      op.insert(ch);
+      expectedDoc += ch;
+      const editRes = await httpRequest(
+        port,
+        {
+          path: '/-/api/graphql',
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: cpCookieA }
+        },
+        JSON.stringify({
+          operationName: 'CodeshareFirepad_createCodeHistory_Mutation',
+          query: 'mutation { createCodeHistory }',
+          variables: {
+            input: {
+              codeshareId: cpRelayId,
+              historyId: encodeHistoryIndex(i),
+              value: JSON.stringify(op.toJSON()),
+              clientId: 'device-A'
+            }
+          }
+        })
+      );
+      const editJson = JSON.parse(editRes.body);
+      assert(!editJson.errors, `Expected edit ${i} to succeed`);
+    }
+
+    // Set room title and create a second file tab with content from Device A
+    const cpTitle = 'Cross Device Check';
+    await httpRequest(
+      port,
+      {
+        path: '/-/api/graphql',
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cpCookieA }
+      },
+      JSON.stringify({
+        operationName: 'updateCodeshareMutation',
+        query: 'mutation { updateCodeshare }',
+        variables: { input: { id: cpRelayId, title: cpTitle } }
+      })
+    );
+    await httpRequest(
+      port,
+      {
+        path: '/-/api/graphql',
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cpCookieA }
+      },
+      JSON.stringify({
+        operationName: 'updateCodeshareFileActionMutation',
+        query: 'mutation { updateCodeshare }',
+        variables: {
+          input: {
+            id: cpRelayId,
+            fileAction: {
+              type: 'create',
+              id: 'file-shared-2',
+              name: 'shared.py',
+              content: 'print("visible on device B")\n',
+              clientId: 'device-A'
+            }
+          }
+        }
+      })
+    );
+
+    // Device B (fresh cookies) joins via /join?room=... and loads the room page
+    const cpJoinRes = await httpRequest(port, {
+      path: `/join?room=${encodeURIComponent(cpShortId)}`,
+      method: 'GET'
+    });
+    assert.strictEqual(cpJoinRes.status, 302);
+    assert.strictEqual(cpJoinRes.headers.location, `/${cpShortId}`);
+
+    const cpRoomB = await httpRequest(port, { path: cpJoinRes.headers.location, method: 'GET' });
+    assert.strictEqual(cpRoomB.status, 200);
+    const bsMatch = cpRoomB.body.match(/window\.__CODESHARE_BOOTSTRAP__ = (\{.*?\});/);
+    assert(bsMatch, 'Expected bootstrap payload on Device B');
+    const bsB = JSON.parse(bsMatch[1]);
+    assert.strictEqual(bsB.codeshare.title, cpTitle);
+    assert(bsB.codeshare.codeCheckpoint && bsB.codeshare.codeCheckpoint.value);
+    const sharedFileB = bsB.codeshare.files.find((f) => f.id === 'file-shared-2');
+    assert(sharedFileB && sharedFileB.content === 'print("visible on device B")\n');
+
+    // Reconstruct using OrderedHistoryBuffer exactly like the browser client
+    const bufB = new OrderedHistoryBuffer();
+    let composedB = new TextOperation();
+    bufB.set(-1, bsB.codeshare.codeCheckpoint);
+    composedB = composedB.compose(TextOperation.fromJSON(bsB.codeshare.codeCheckpoint.value));
+    for (const edge of bsB.codeshare.codeHistory.edges) {
+      bufB.set(decodeHistoryId(edge.node.historyId), edge);
+    }
+    for (const [idx, edge] of bufB.entries()) {
+      if (idx !== -1) composedB = composedB.compose(TextOperation.fromJSON(edge.node.value));
+    }
+    assert.strictEqual(bufB.outOfOrder.size, 0);
+    assert.strictEqual(composedB.apply(''), expectedDoc);
+    assert.deepStrictEqual(bufB.nextHistoryId(), [encodeHistoryIndex(105), 105]);
+    console.log('✓ Cross-Device Join after 100+ edits (checkpoint compaction), title & secondary file sync verified.');
+
     wsA.close();
     wsB.close();
   } finally {

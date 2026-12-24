@@ -932,13 +932,21 @@
         .catch(() => {});
     }
 
-    const throttledSendSecondaryFileUpdate = createTrailingThrottle((tabId, content) => {
-      sendFileAction({
-        type: 'update',
-        id: tabId,
-        content
-      });
-    }, 280);
+    const secondaryFileTimers = new Map();
+    const throttledSendSecondaryFileUpdate = (tabId, content) => {
+      if (secondaryFileTimers.has(tabId)) {
+        clearTimeout(secondaryFileTimers.get(tabId));
+      }
+      const timer = setTimeout(() => {
+        secondaryFileTimers.delete(tabId);
+        sendFileAction({
+          type: 'update',
+          id: tabId,
+          content
+        });
+      }, 280);
+      secondaryFileTimers.set(tabId, timer);
+    };
 
     const throttledSendLiveFileRename = createTrailingThrottle(
       (tabId, name, modeName, ownerToken, renameRev) => {
@@ -1599,14 +1607,21 @@
       }
     }
 
-    async function sendInFlightOperation() {
+    let inFlightRetryTimer = null;
+    let catchUpPromise = null;
+
+    async function sendInFlightOperation(attempt = 0) {
       if (!inFlightOp) return;
+      if (inFlightRetryTimer) {
+        clearTimeout(inFlightRetryTimer);
+        inFlightRetryTimer = null;
+      }
       const [historyId, index] = receivedHistory.nextHistoryId();
       inFlightIndex = index;
       sentTextOps.set(index, inFlightOp);
 
       try {
-        await gqlClient.request({
+        const res = await gqlClient.request({
           operationName: 'CodeshareFirepad_createCodeHistory_Mutation',
           query: `mutation CodeshareFirepad_createCodeHistory_Mutation($input: CreateCodeHistoryInput!) {
             createCodeHistory(input: $input) {
@@ -1622,12 +1637,41 @@
             }
           }
         });
+        // Process ACK directly so HTTP-fallback mutations never stall awaiting a WS echo
+        const ackEdge =
+          res && res.createCodeHistory && res.createCodeHistory.newCodeHistoryEdge;
+        if (ackEdge) {
+          handleIncomingCodeHistoryEdge(ackEdge);
+        }
       } catch (err) {
         if (err.code === 'MIGRATED' || err.status === 410) {
           handleRoomMigrated();
+          return;
         }
-        // Note: on HISTORY_ID_COLLISION (409), the winning remote operation arrives via
-        // `onCodeHistoryCreationsSubscription`, which transforms `inFlightOp` and retries!
+        if (err.code === 'FORBIDDEN' || err.status === 403) {
+          sentTextOps.delete(index);
+          inFlightOp = null;
+          inFlightIndex = null;
+          bufferedOp = null;
+          showToast(err.message || 'You do not have permission to edit this room.', {
+            duration: 3000
+          });
+          return;
+        }
+        if (err.code === 'HISTORY_ID_COLLISION' || err.status === 409) {
+          // Immediately catch up so missed operations transform `inFlightOp` and retry
+          catchUpRoomState();
+          return;
+        }
+        // Transient network / cold-start error: retry with backoff so typing is never lost
+        sentTextOps.delete(index);
+        if (inFlightOp && attempt < 5) {
+          const retryDelay = Math.min(8000, 500 * Math.pow(2, attempt));
+          inFlightRetryTimer = setTimeout(() => {
+            inFlightRetryTimer = null;
+            sendInFlightOperation(attempt + 1);
+          }, retryDelay);
+        }
       }
     }
 
@@ -1906,33 +1950,75 @@
       }
     });
 
-    // Catch-Up Refetch on WebSocket Reconnect (`CodeshareIdCodeshareReconnectQuery` + `refetchableCodeHistoryEdgesRefetchQuery`)
-    gqlClient.on('reconnected', async () => {
-      try {
-        const [, lastIdx] = receivedHistory.lastHistoryId();
-        const afterCursor = lastIdx >= 0 ? OT.encodeRelayConnId(lastIdx) : null;
-        const data = await gqlClient.request({
-          operationName: 'CodeshareIdCodeshareReconnectQuery',
-          query: `query CodeshareIdCodeshareReconnectQuery($codeshareId: String!, $codeHistoryAfter: String, $codeHistoryFirst: Int!) {
-            codeshare(id: $codeshareId) {
-              id slug title modeName tabSize migratedAt canEdit { me userIds }
-              files { id name modeName content updatedAt lastClientId canRename ownerToken renameRev createdBy { me userId } }
-              codeHistory(after: $codeHistoryAfter, first: $codeHistoryFirst) { edges { node { id historyId value createdAt createdBy { me userId clientId } } cursor } }
+    // Catch-Up Sync on Initial Connect, Reconnect, Pagination, or OT Revision Collision
+    function catchUpRoomState() {
+      if (catchUpPromise) return catchUpPromise;
+      catchUpPromise = (async () => {
+        try {
+          let hasMore = true;
+          let safetyPages = 0;
+          while (hasMore && safetyPages < 20) {
+            safetyPages++;
+            const [, lastIdx] = receivedHistory.lastHistoryId();
+            const afterCursor = lastIdx >= 0 ? OT.encodeRelayConnId(lastIdx) : null;
+            const data = await gqlClient.request({
+              operationName: 'CodeshareIdCodeshareReconnectQuery',
+              query: `query CodeshareIdCodeshareReconnectQuery($codeshareId: String!, $codeHistoryAfter: String, $codeHistoryFirst: Int!) {
+                codeshare(id: $codeshareId) {
+                  id slug title modeName tabSize migratedAt canEdit { me userIds }
+                  files { id name modeName content updatedAt lastClientId canRename ownerToken renameRev createdBy { me userId } }
+                  codeCheckpoint { codeHistoryId value codeHistoryEdge { node { id historyId value createdAt createdBy { me userId clientId } } cursor } }
+                  codeHistory(after: $codeHistoryAfter, first: $codeHistoryFirst) { edges { node { id historyId value createdAt createdBy { me userId clientId } } cursor } pageInfo { endCursor hasNextPage } }
+                }
+              }`,
+              variables: {
+                codeshareId: codeshare.id,
+                codeHistoryAfter: afterCursor,
+                codeHistoryFirst: 1000
+              }
+            });
+            if (!data || !data.codeshare) break;
+            applyRemoteCodeshareMetadata(data.codeshare);
+            if (
+              receivedHistory.size === 0 &&
+              data.codeshare.codeCheckpoint &&
+              data.codeshare.codeCheckpoint.value
+            ) {
+              receivedHistory.set(-1, data.codeshare.codeCheckpoint);
+              applyTextOperationToCodeMirror(
+                OT.TextOperation.fromJSON(data.codeshare.codeCheckpoint.value)
+              );
+              updatePlaceholderVisibility();
+              updateRevisionBadge();
             }
-          }`,
-          variables: {
-            codeshareId: codeshare.id,
-            codeHistoryAfter: afterCursor,
-            codeHistoryFirst: 1000
+            const missedEdges =
+              (data.codeshare.codeHistory && data.codeshare.codeHistory.edges) || [];
+            missedEdges.forEach((edge) => handleIncomingCodeHistoryEdge(edge));
+            const pageInfo = data.codeshare.codeHistory && data.codeshare.codeHistory.pageInfo;
+            hasMore = Boolean(pageInfo && pageInfo.hasNextPage && missedEdges.length > 0);
           }
-        });
-        if (data && data.codeshare) {
-          applyRemoteCodeshareMetadata(data.codeshare);
-          const missedEdges = (data.codeshare.codeHistory && data.codeshare.codeHistory.edges) || [];
-          missedEdges.forEach((edge) => handleIncomingCodeHistoryEdge(edge));
+          // If an operation was waiting after a collision/disconnect and wasn't ACKed yet, retry it
+          if (inFlightOp && !inFlightRetryTimer) {
+            sendInFlightOperation();
+          }
+        } catch (_) {
+        } finally {
+          catchUpPromise = null;
         }
-      } catch (_) {}
-    });
+      })();
+      return catchUpPromise;
+    }
+
+    gqlClient.on('connected', () => catchUpRoomState());
+    gqlClient.on('reconnected', () => catchUpRoomState());
+    if (
+      (gqlClient.ws && gqlClient.ws.readyState === WebSocket.OPEN) ||
+      (codeshare.codeHistory &&
+        codeshare.codeHistory.pageInfo &&
+        codeshare.codeHistory.pageInfo.hasNextPage)
+    ) {
+      catchUpRoomState();
+    }
 
     function applyRemoteCodeshareMetadata(updated) {
       codeshare = Object.assign(codeshare, updated);
@@ -2133,9 +2219,6 @@
         codeshare.title = resolvedTitle;
         const navTitle = document.getElementById('navbar-room-title');
         if (navTitle) navTitle.textContent = resolvedTitle;
-        if (slugPreviewEl && document.activeElement !== slugPreviewEl) {
-          slugPreviewEl.textContent = toUrlSlug(val, codeshare.shortId);
-        }
         document.title = `${resolvedTitle} - CodeeFlow`;
         throttledUpdateCodeshare({ title: resolvedTitle });
       });
@@ -2143,7 +2226,11 @@
         if (e.key === 'Enter') {
           e.preventDefault();
           if (e.isComposing || e.keyCode === 229) return;
-          navigateToUrlSlug(titleInput.value);
+          const resolvedTitle = stripCurrentRoomIdPrefix(titleInput.value) || codeshare.shortId;
+          codeshare.title = resolvedTitle;
+          throttledUpdateCodeshare({ title: resolvedTitle });
+          titleInput.blur();
+          showToast('Room title saved.', { duration: 2000 });
         }
       });
     }
@@ -3140,7 +3227,7 @@
             raw = parsed.pathname;
           }
         } catch (_) {}
-        raw = raw.replace(/^\/+|\/+$/g, '');
+        raw = raw.split('?')[0].replace(/^\/+|\/+$/g, '');
         if (raw.includes('/')) {
           const parts = raw.split('/').filter(Boolean);
           raw = parts[parts.length - 1] || '';
